@@ -2,25 +2,29 @@ name: Enterprise CI/CD Pipeline
 
 on:
   pull_request:
-    branches: [main, release/*]
+    branches:
+      - main
+      - "release/*"
     paths-ignore:
       - "docs/**"
       - "**/*.md"
   push:
-    branches: [main]
-    tags: ["v*.*.*"]
+    branches:
+      - main
+    tags:
+      - "v*.*.*"
   workflow_dispatch:
     inputs:
       target_env:
-        description: "Target deployment environment"
+        description: Target deployment environment
         required: true
-        default: "staging"
+        default: staging
         type: choice
         options:
           - staging
           - production
       dry_run:
-        description: "Run validation and plan without applying changes"
+        description: Run validation and plan without applying changes
         required: false
         default: true
         type: boolean
@@ -29,120 +33,217 @@ permissions:
   contents: read
 
 concurrency:
-  group: workflow-ref
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   changes-and-context:
     runs-on: ubuntu-latest
+    outputs:
+      app_changed: ${{ steps.filter.outputs.app }}
+      infra_changed: ${{ steps.filter.outputs.infra }}
+      target_env: ${{ steps.target.outputs.environment }}
+      dry_run: ${{ steps.target.outputs.dry_run }}
     steps:
       - name: Checkout repository
-        run: echo "Checking out repository..."
+        uses: actions/checkout@v4
 
       - name: Detect changed domains
         id: filter
-        run: echo "Detecting changed domains: app (src/**, package*.json, Dockerfile) and infra (infra/**, terraform/**)..."
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            app:
+              - 'src/**'
+              - 'package*.json'
+              - 'Dockerfile'
+            infra:
+              - 'infra/**'
+              - 'terraform/**'
 
       - name: Resolve deployment target
         id: target
-        run: echo "Resolving deployment target for current event and ref..."
+        shell: bash
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            environment="${{ inputs.target_env }}"
+            dry_run="${{ inputs.dry_run }}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            environment="production"
+            dry_run="false"
+          else
+            environment="staging"
+            dry_run="false"
+          fi
+
+          echo "environment=${environment}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${dry_run}" >> "$GITHUB_OUTPUT"
 
   test-matrix:
     needs: changes-and-context
-    runs-on: ubuntu-latest
+    if: needs.changes-and-context.outputs.app_changed == 'true'
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-        node: ["20", "22"]
+        os:
+          - ubuntu-latest
+          - macos-latest
+        node:
+          - "20"
+          - "22"
         exclude:
           - os: macos-latest
             node: "20"
     steps:
       - name: Checkout repository
-        run: echo "Checking out repository on matrix OS..."
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
-        run: echo "Setting up Node.js with npm cache..."
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
 
       - name: Install dependencies
-        run: echo "Installing dependencies (npm ci)..."
+        run: npm ci
 
       - name: Lint and typecheck
-        run: echo "Running linter and typechecker..."
+        run: |
+          npm run lint
+          npm run typecheck
 
       - name: Run unit and integration tests with coverage
-        run: echo "Running unit and integration tests with coverage..."
+        run: npm test -- --coverage
 
       - name: Upload test report artifact
         if: always()
-        run: echo "Uploading test report artifact (retention: 14 days)..."
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report-${{ matrix.os }}-node-${{ matrix.node }}
+          path: |
+            coverage/
+            test-results/
+          if-no-files-found: ignore
+          retention-days: 14
 
   security-audit:
     needs: changes-and-context
+    if: needs.changes-and-context.outputs.app_changed == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      security-events: write
     steps:
       - name: Checkout repository
-        run: echo "Checking out repository for security audit..."
+        uses: actions/checkout@v4
 
       - name: Setup Node.js
-        run: echo "Setting up Node.js..."
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
 
       - name: Install dependencies
-        run: echo "Installing dependencies for security audit..."
+        run: npm ci
 
       - name: Audit production dependencies
-        run: echo "Auditing production dependencies at severity level high..."
+        run: npm audit --omit=dev --audit-level=high
 
   build-and-push:
-    needs: [changes-and-context, test-matrix, security-audit]
+    needs:
+      - changes-and-context
+      - test-matrix
+      - security-audit
+    if: >-
+      always() &&
+      needs.changes-and-context.result == 'success' &&
+      needs.changes-and-context.outputs.app_changed == 'true' &&
+      (needs.test-matrix.result == 'success' || needs.test-matrix.result == 'skipped') &&
+      (needs.security-audit.result == 'success' || needs.security-audit.result == 'skipped') &&
+      github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-      id-token: write
     steps:
       - name: Checkout repository
-        run: echo "Checking out repository for container build..."
+        uses: actions/checkout@v4
 
-      - name: Log in to Container Registry
-        run: echo "Logging in to container registry..."
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract Docker metadata
         id: meta
-        run: echo "Extracting Docker tags and labels..."
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
 
       - name: Set up Docker Buildx
-        run: echo "Setting up Docker Buildx builder..."
+        uses: docker/setup-buildx-action@v3
 
       - name: Build and push multi-arch image
         id: build
-        run: echo "Building and pushing multi-arch image (linux/amd64, linux/arm64)..."
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
 
       - name: Write build summary
-        run: echo "Writing built container image summary..."
+        run: |
+          {
+            echo "## Container image"
+            echo
+            echo "Repository: \`ghcr.io/${GITHUB_REPOSITORY}\`"
+            echo "Digest: \`${{ steps.build.outputs.digest }}\`"
+            echo
+            echo "Tags:"
+            echo '${{ steps.meta.outputs.tags }}'
+          } >> "$GITHUB_STEP_SUMMARY"
 
   deploy:
-    needs: [changes-and-context, build-and-push]
+    needs:
+      - changes-and-context
+      - build-and-push
+    if: >-
+      always() &&
+      needs.changes-and-context.result == 'success' &&
+      needs.changes-and-context.outputs.app_changed == 'true' &&
+      needs.build-and-push.result == 'success' &&
+      github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     environment:
-      name: staging
+      name: ${{ needs.changes-and-context.outputs.target_env }}
     concurrency:
-      group: deploy-env
+      group: deploy-${{ needs.changes-and-context.outputs.target_env }}
       cancel-in-progress: false
     permissions:
       contents: read
       id-token: write
     steps:
       - name: Checkout repository
-        run: echo "Checking out repository for deployment..."
+        uses: actions/checkout@v4
 
       - name: Authenticate to cloud provider via OIDC
-        id: auth
-        run: echo "Exchanging OIDC token for short-lived cloud credentials..."
+        run: |
+          echo "Configure your cloud provider's OIDC login action here."
+          echo "Set up the required cloud identity and repository secrets first."
 
       - name: Execute deployment or dry-run
-        run: echo "Executing deployment or dry-run validation..."
+        env:
+          TARGET_ENV: ${{ needs.changes-and-context.outputs.target_env }}
+          DRY_RUN: ${{ needs.changes-and-context.outputs.dry_run }}
+          IMAGE: ghcr.io/${{ github.repository }}:${{ github.sha }}
+        run: |
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "Validating deployment of $IMAGE to $TARGET_ENV (dry run)."
+          else
+            echo "Deploying $IMAGE to $TARGET_ENV."
+            echo "Replace this command with your cloud deployment command."
+          fi
