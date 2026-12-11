@@ -2,7 +2,7 @@ name: Enterprise CI/CD Pipeline
 
 on:
   pull_request:
-    branches: [main, release/*]
+    branches: [master, release/*]
     paths-ignore:
       - "docs/**"
       - "**/*.md"
