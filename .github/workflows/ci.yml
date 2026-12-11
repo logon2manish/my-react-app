@@ -100,7 +100,7 @@ jobs:
 
       - name: Upload test report artifact
         if: always()
-        run: echo "Uploading test report artifact test-results-${{ matrix.os }}-node${{ matrix.node }} (retention: 14 days)..."
+        run: echo "Uploading test report artifact..."
 
   security-audit:
     needs: changes-and-context
