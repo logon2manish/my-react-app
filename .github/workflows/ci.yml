@@ -2,7 +2,7 @@ name: Enterprise CI/CD Pipeline
 
 on:
   pull_request:
-    branches: [master, release/*]
+    branches: [main, release/*]
     paths-ignore:
       - "docs/**"
       - "**/*.md"
@@ -29,49 +29,27 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
-env:
-  NODE_VERSION: "22"
-  REGISTRY: ghcr.io
+  group: workflow-ref
+  cancel-in-progress: true
 
 jobs:
   changes-and-context:
     runs-on: ubuntu-latest
-    outputs:
-      run_app: ${{ steps.filter.outputs.app }}
-      run_infra: ${{ steps.filter.outputs.infra }}
-      deploy_target: ${{ steps.target.outputs.env }}
     steps:
       - name: Checkout repository
         run: echo "Checking out repository..."
 
       - name: Detect changed domains
         id: filter
-        run: |
-          echo "Detecting changed domains: app (src/**, package*.json, Dockerfile) and infra (infra/**, terraform/**)..."
-          echo "app=true" >> "$GITHUB_OUTPUT"
-          echo "infra=false" >> "$GITHUB_OUTPUT"
+        run: echo "Detecting changed domains: app (src/**, package*.json, Dockerfile) and infra (infra/**, terraform/**)..."
 
       - name: Resolve deployment target
         id: target
-        run: |
-          echo "Resolving deployment target for event ${{ github.event_name }} on ref ${{ github.ref }}..."
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            echo "env=${{ inputs.target_env }}" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref }}" == "refs/heads/main" ]]; then
-            echo "env=staging" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.ref_type }}" == "tag" ]]; then
-            echo "env=production" >> "$GITHUB_OUTPUT"
-          else
-            echo "env=none" >> "$GITHUB_OUTPUT"
-          fi
+        run: echo "Resolving deployment target for current event and ref..."
 
   test-matrix:
     needs: changes-and-context
-    if: needs.changes-and-context.outputs.run_app == 'true' || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
@@ -82,29 +60,26 @@ jobs:
             node: "20"
     steps:
       - name: Checkout repository
-        run: echo "Checking out repository on ${{ matrix.os }}..."
+        run: echo "Checking out repository on matrix OS..."
 
-      - name: Setup Node.js ${{ matrix.node }}
-        run: echo "Setting up Node.js ${{ matrix.node }} with npm cache..."
+      - name: Setup Node.js
+        run: echo "Setting up Node.js with npm cache..."
 
       - name: Install dependencies
         run: echo "Installing dependencies (npm ci)..."
 
       - name: Lint and typecheck
-        run: |
-          echo "Running linter..."
-          echo "Running typechecker..."
+        run: echo "Running linter and typechecker..."
 
       - name: Run unit and integration tests with coverage
-        run: echo "Running unit and integration tests with coverage on Node ${{ matrix.node }}..."
+        run: echo "Running unit and integration tests with coverage..."
 
       - name: Upload test report artifact
         if: always()
-        run: echo "Uploading test report artifact..."
+        run: echo "Uploading test report artifact (retention: 14 days)..."
 
   security-audit:
     needs: changes-and-context
-    if: needs.changes-and-context.outputs.run_app == 'true' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -114,7 +89,7 @@ jobs:
         run: echo "Checking out repository for security audit..."
 
       - name: Setup Node.js
-        run: echo "Setting up Node.js ${{ env.NODE_VERSION }}..."
+        run: echo "Setting up Node.js..."
 
       - name: Install dependencies
         run: echo "Installing dependencies for security audit..."
@@ -124,56 +99,39 @@ jobs:
 
   build-and-push:
     needs: [changes-and-context, test-matrix, security-audit]
-    if: >-
-      !cancelled() &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      needs.changes-and-context.outputs.run_app == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
       id-token: write
-    outputs:
-      image_digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout repository
         run: echo "Checking out repository for container build..."
 
       - name: Log in to Container Registry
-        run: echo "Logging in to ${{ env.REGISTRY }} as ${{ github.actor }}..."
+        run: echo "Logging in to container registry..."
 
       - name: Extract Docker metadata
         id: meta
-        run: |
-          echo "Extracting Docker tags and labels for ${{ env.REGISTRY }}/${{ github.repository_owner }}/app..."
-          echo "digest=sha256:0000000000000000000000000000000000000000000000000000000000000000" >> "$GITHUB_OUTPUT"
+        run: echo "Extracting Docker tags and labels..."
 
       - name: Set up Docker Buildx
         run: echo "Setting up Docker Buildx builder..."
 
       - name: Build and push multi-arch image
         id: build
-        run: |
-          echo "Building and pushing multi-arch image (linux/amd64, linux/arm64) with GHA cache..."
-          echo "digest=sha256:0000000000000000000000000000000000000000000000000000000000000000" >> "$GITHUB_OUTPUT"
+        run: echo "Building and pushing multi-arch image (linux/amd64, linux/arm64)..."
 
       - name: Write build summary
-        run: |
-          echo "### Built Container Image" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Digest:** \`${{ steps.build.outputs.digest }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "Wrote build summary to GITHUB_STEP_SUMMARY."
+        run: echo "Writing built container image summary..."
 
   deploy:
     needs: [changes-and-context, build-and-push]
-    if: >-
-      !cancelled() &&
-      needs.changes-and-context.outputs.deploy_target != 'none' &&
-      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment:
-      name: ${{ needs.changes-and-context.outputs.deploy_target }}
+      name: staging
     concurrency:
-      group: deploy-${{ needs.changes-and-context.outputs.deploy_target }}
+      group: deploy-env
       cancel-in-progress: false
     permissions:
       contents: read
@@ -184,15 +142,7 @@ jobs:
 
       - name: Authenticate to cloud provider via OIDC
         id: auth
-        run: echo "Exchanging GitHub OIDC token for short-lived cloud credentials targeting ${{ needs.changes-and-context.outputs.deploy_target }}..."
+        run: echo "Exchanging OIDC token for short-lived cloud credentials..."
 
       - name: Execute deployment or dry-run
-        env:
-          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
-          DRY_RUN: ${{ inputs.dry_run || 'false' }}
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.dry_run }}" == "true" ]]; then
-            echo "Dry-run enabled: validating manifest for digest ${IMAGE_DIGEST} in ${{ needs.changes-and-context.outputs.deploy_target }}."
-          else
-            echo "Deploying ${IMAGE_DIGEST} to ${{ needs.changes-and-context.outputs.deploy_target }}..."
-          fi
+        run: echo "Executing deployment or dry-run validation..."
